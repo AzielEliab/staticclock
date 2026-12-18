@@ -10,6 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import threading
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -176,6 +183,68 @@ def _append_line(path: Path, tick: Click) -> None:
         fh.write(_click_json_line(tick))
         fh.write("\n")
         fh.flush()
+        os.fsync(fh.fileno())
+
+
+# AUD-090: per-path in-process locks; cross-process exclusion uses fcntl.flock on a sidecar.
+_PATH_LOCKS: dict[str, threading.Lock] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+
+
+def _thread_lock_for(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+class _FileLock:
+    """Exclusive lock: per-path threading.Lock plus flock on ``<timeline>.lock``."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._tlock = _thread_lock_for(path)
+        self._fd: int | None = None
+
+    def __enter__(self) -> "_FileLock":
+        self._tlock.acquire()
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self.path.with_name(self.path.name + ".lock")
+            self._fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+            if fcntl is not None:
+                fcntl.flock(self._fd, fcntl.LOCK_EX)
+        except BaseException:
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None
+            self._tlock.release()
+            raise
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        try:
+            if self._fd is not None:
+                if fcntl is not None:
+                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+                os.close(self._fd)
+                self._fd = None
+        finally:
+            self._tlock.release()
+
+
+def _read_clicks(path: Path) -> tuple[Click, ...]:
+    clicks: list[Click] = []
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            clicks.append(Click.from_dict(json.loads(line)))
+    return tuple(clicks)
 
 
 class Timeline:
@@ -283,18 +352,31 @@ class Timeline:
         source: str = "local",
         second: str | None = None,
     ) -> Click:
+        if self._path is not None:
+            with _FileLock(self._path):
+                # Re-read the on-disk tail while holding the lock so another
+                # thread or process that appended is picked up.
+                disk = _read_clicks(self._path)
+                if len(disk) < len(self._clicks):
+                    raise ValueError(f"timeline on disk is shorter than in memory: {self._path}")
+                self._clicks = disk
+                tick = self._make_tick(action, source=source, second=second)
+                _append_line(self._path, tick)
+                self._clicks = self._clicks + (tick,)
+                return tick
+        tick = self._make_tick(action, source=source, second=second)
+        self._clicks = self._clicks + (tick,)
+        return tick
+
+    def _make_tick(self, action: str, *, source: str, second: str | None) -> Click:
         prev = self._clicks[-1].hash if self._clicks else GENESIS_PREV_HASH
-        tick = Click.create(
+        return Click.create(
             click=len(self._clicks) + 1,
             action=action,
             source=source,
             prev_hash=prev,
             second=second,
         )
-        if self._path is not None:
-            _append_line(self._path, tick)
-        self._clicks = self._clicks + (tick,)
-        return tick
 
     def timeslate(self) -> dict[str, Any] | None:
         """Timeslate of the tip click, or None on an empty gear.
