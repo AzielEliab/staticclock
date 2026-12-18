@@ -543,10 +543,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.cmd in {"ui", "serve"}:
-        from staticclock.ui import serve
+        from staticclock.ui import cli_port_choice, serve
 
+        port, fallback = cli_port_choice(args.port, 8765, argv=argv)
         try:
-            serve(host=args.host, port=args.port)
+            serve(host=args.host, port=port, fallback=fallback)
         except ValueError as exc:
             return _fail(str(exc))
         except OSError as exc:
