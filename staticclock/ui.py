@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import errno
 import json
+import os
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from urllib.parse import urlparse
@@ -221,6 +223,71 @@ def _open_url(host: str, port: int) -> str:
     return f"http://{host}:{port}/"
 
 
+# --- Port fallback (ARCH-001 port collisions) ---------------------------------
+# The documented default port stays the first try. When the caller did not pick a
+# port and the default is taken (EADDRINUSE on bind), bind the next free port in
+# default..default+PORT_FALLBACK_SPAN directly (no connect_ex probe). An explicit
+# --port never moves: it fails with an accurate "already in use" message.
+PORT_FALLBACK_SPAN = 20
+
+
+def port_in_use(exc: OSError) -> bool:
+    return exc.errno == errno.EADDRINUSE or getattr(exc, "winerror", None) == 10048
+
+
+def bind_with_fallback(factory, host: str, port: int, fallback: bool):
+    """Call factory(host, candidate) which binds; return (server, bound_port).
+
+    factory must raise OSError (or the app's own bind error) when the port is taken.
+    """
+    inner = factory
+
+    def factory(h, p):  # noqa: F811 - adapt StaticClock's ValueError-wrapped EADDRINUSE
+        try:
+            return inner(h, p)
+        except PortInUseError as exc:
+            raise OSError(errno.EADDRINUSE, str(exc)) from exc
+
+    port = int(port)
+    if not fallback or port <= 0:
+        return factory(host, port), port
+    last_exc: OSError | None = None
+    for candidate in range(port, min(port + PORT_FALLBACK_SPAN, 65535) + 1):
+        try:
+            return factory(host, candidate), candidate
+        except OSError as exc:
+            if not port_in_use(exc):
+                raise
+            last_exc = exc
+    raise OSError(
+        errno.EADDRINUSE,
+        f"no free port in {port}-{min(port + PORT_FALLBACK_SPAN, 65535)} ({last_exc})",
+    )
+
+
+def cli_port_choice(port, default_port: int, argv=None, env_names=()):
+    """Return (port, fallback). fallback is False when --port (or a port env var) was given."""
+    # argv=None means the process arguments; pass the argv that argparse parsed.
+    args = list(sys.argv[1:] if argv is None else argv)
+    if any(a == "--port" or a.startswith("--port=") for a in args):
+        return (default_port if port is None else int(port)), False
+    for name in env_names:
+        raw = (os.environ.get(name) or "").strip()
+        if raw:
+            try:
+                return int(raw), False
+            except ValueError:
+                raise ValueError(f"{name} must be an integer port (got {raw!r}).") from None
+    return (default_port if port is None else int(port)), True
+# --- end port fallback --------------------------------------------------------
+
+
+class PortInUseError(ValueError):
+    """Port busy. Subclass of ValueError so existing callers keep catching ValueError."""
+
+    errno = errno.EADDRINUSE
+
+
 def make_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
     if host not in LOOPBACK:
         raise ValueError("StaticClock UI binds loopback only (127.0.0.1). Try: staticclock ui")
@@ -228,14 +295,27 @@ def make_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServe
         return ThreadingHTTPServer((host, port), Handler)
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
-            raise ValueError(
-                f"Port {port} is already in use. Try: staticclock ui --port {port + 1}"
+            raise PortInUseError(
+                f"Port {port} is already in use (by StaticClock or another local app). "
+                "Try: staticclock ui --port <other port>"
             ) from exc
         raise
 
 
-def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
-    httpd = make_server(host, port)
+def serve(host: str = "127.0.0.1", port: int = 8765, *, fallback: bool = False) -> None:
+    requested_port = port
+    try:
+        httpd, _bound = bind_with_fallback(make_server, host, port, fallback)
+    except OSError as exc:
+        if port_in_use(exc) and isinstance(exc.__cause__, PortInUseError):
+            raise exc.__cause__
+        raise
+    if int(httpd.server_address[1]) != int(requested_port):
+        print(
+            f"Port {requested_port} is already in use (by StaticClock or another local app); "
+            f"using port {int(httpd.server_address[1])} instead.",
+            flush=True,
+        )
     bound_host, bound_port = httpd.server_address[:2]
     print(f"Open {_open_url(str(bound_host), int(bound_port))}", flush=True)
     try:
