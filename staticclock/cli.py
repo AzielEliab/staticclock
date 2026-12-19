@@ -26,6 +26,25 @@ from staticclock.azos import AzosHook
 from staticclock.engine import OUTPUT_FIELDS, StaticClock
 from staticclock.timeline import Timeline
 
+
+def port_number(value: str) -> int:
+    """argparse type for --port: a whole number from 0 to 65535 (0 = OS-picked free port).
+
+    Rejects out-of-range values up front with a usage error (exit 2) instead of
+    letting the bind fail later with OverflowError.
+    """
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"port must be a whole number from 0 to 65535 (got {value!r})"
+        ) from None
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError(
+            f"port must be a whole number from 0 to 65535 (got {port})"
+        )
+    return port
+
 AUTHOR = "Aziel Eliab"
 
 START_COMMANDS: tuple[tuple[str, str], ...] = (
@@ -270,7 +289,7 @@ def _build_parser() -> FriendlyParser:
             epilog="Example: staticclock ui",
         )
         command.add_argument("--host", default="127.0.0.1", help="Loopback host (default 127.0.0.1).")
-        command.add_argument("--port", type=int, default=8765, help="Port (default 8765).")
+        command.add_argument("--port", type=port_number, default=8765, help="Port (default 8765).")
 
     p_doc = add(
         "doctor",
